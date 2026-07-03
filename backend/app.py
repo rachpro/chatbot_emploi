@@ -1,14 +1,18 @@
 import sys
 import os
+from flask import Flask, request, jsonify, send_from_directory
+from flask_cors import CORS
 
 # Ajouter le répertoire parent au chemin de recherche des modules
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from flask import Flask, request, jsonify, send_from_directory
-from nlp.nlp_model import process_user_query
-from scraping.scraper import scrape_jobs
+# Import des nouveaux modules corrigés
+from nlp.nlp_model import extract_skills
+from db_config.database import search_jobs_by_skills, log_interaction
+from scraping.scraper import JobScraper
 
 app = Flask(__name__, static_folder='../frontend', static_url_path='')
+CORS(app) # Autorise les requêtes depuis le frontend
 
 @app.route('/')
 def index():
@@ -18,35 +22,45 @@ def index():
 def chat():
     data = request.json
     user_message = data.get('message')
+    user_id = data.get('user_id', 'anonymous')
     
     if not user_message:
         return jsonify({'response': "Veuillez envoyer un message."}), 400
 
-    # Analyse du message utilisateur avec SpaCy
-    analysis_result = process_user_query(user_message)
-    skills = analysis_result.get('skills', [])
+    # 1. Analyse du message utilisateur avec SpaCy pour extraire les compétences
+    detected_skills = extract_skills(user_message)
     
-    if skills:
-        # Si des compétences sont détectées, on simule une recherche d'emploi
-        # Dans un cas réel, on chercherait d'abord dans la base de données PostgreSQL
-        # et on lancerait le scraping si nécessaire.
-        jobs = []
-        for skill in skills:
-            jobs.extend(scrape_jobs(skill, "Ouagadougou"))
+    if detected_skills:
+        # 2. Recherche d'offres réelles dans la base PostgreSQL
+        job_results = search_jobs_by_skills(detected_skills)
         
-        # Limiter le nombre de résultats et formater la réponse
-        unique_jobs = {job['title']: job for job in jobs}.values()
-        job_list = list(unique_jobs)[:3]
-        
-        if job_list:
-            response_text = f"Basé sur vos compétences en {', '.join(skills)}, voici quelques offres d'emploi à Ouagadougou :\n"
-            for i, job in enumerate(job_list, 1):
-                response_text += f"\n{i}. {job['title']} chez {job['company']} - {job['url']}"
-            return jsonify({'response': response_text})
+        if job_results:
+            response_text = f"J'ai détecté les compétences suivantes : **{', '.join(detected_skills)}**. Voici les meilleures offres correspondantes au Burkina Faso :\n"
+            for i, job in enumerate(job_results, 1):
+                response_text += f"\n{i}. **{job['title']}** chez *{job['company']}* ({job['location']})\n   👉 [Voir l'offre]({job['url']})\n"
         else:
-            return jsonify({'response': f"J'ai bien noté vos compétences en {', '.join(skills)}, mais je n'ai pas trouvé d'offres correspondantes pour le moment."})
+            response_text = f"J'ai bien noté vos compétences en **{', '.join(detected_skills)}**, mais je n'ai pas encore d'offres correspondantes dans ma base. Je continue mes recherches !"
     else:
-        return jsonify({'response': "Pourriez-vous me parler davantage de vos compétences techniques (ex: Python, SQL, Analyse de données) afin que je puisse vous aider ?"})
+        response_text = "Pourriez-vous me parler davantage de vos compétences techniques (ex: Comptabilité, Python, Gestion de projet, BTP) afin que je puisse vous proposer des offres adaptées ?"
+
+    # 3. Enregistrement de l'interaction dans la base de données
+    try:
+        log_interaction(user_id, user_message, detected_skills, response_text)
+    except:
+        pass # Ignore si la base n'est pas encore configurée
+
+    return jsonify({'response': response_text})
+
+@app.route('/scrape', methods=['POST'])
+def trigger_scrape():
+    """Route pour lancer le scraping manuellement depuis l'interface si besoin"""
+    try:
+        scraper = JobScraper()
+        jobs = scraper.run_all()
+        return jsonify({"status": "success", "message": f"{len(jobs)} offres récupérées."})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
 
 if __name__ == '__main__':
+    # On lance le serveur sur le port 5000
     app.run(debug=True, port=5000)
